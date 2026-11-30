@@ -64,3 +64,14 @@ def test_long_tool_results_are_truncated():
 
 def test_system_prompt_marks_tool_text_untrusted():
     assert "untrusted" in agent.SYSTEM_PROMPT.lower()
+
+
+def test_loop_records_langgraph_style_phases():
+    llm = ScriptedLLM([tool_use("run_query", {"sql": "SELECT 1"}), text("One.")])
+    res = agent.run_agent("q", llm, [], lambda n, a: "{}")
+    assert res.phases == [
+        agent.Phase.CALL_MODEL.value,
+        agent.Phase.CALL_TOOLS.value,
+        agent.Phase.CALL_MODEL.value,
+        agent.Phase.FINAL.value,
+    ]

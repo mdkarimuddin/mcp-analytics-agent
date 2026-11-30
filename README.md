@@ -23,7 +23,8 @@ dbagent restore 1                             # undo by restoring the snapshot
 ## Architecture
 
 ```
-user -> CLI -> agent loop (Anthropic API, max 8 steps, token budget)
+user -> CLI -> agent state machine (CALL_MODEL / CALL_TOOLS / FINAL / LIMIT)
+                 Anthropic API, max 8 steps, token budget  (LangGraph-style nodes, plain Python)
                  |  MCP client (stdio)
             MCP server: list_tables, describe_table, find_columns, run_query, propose_change
                  |
@@ -50,19 +51,30 @@ human-only (CLI, never exposed through MCP): approve, reject, restore
 ## Tests and evaluation
 
 ```bash
-pip install -e ".[dev]" && pytest --cov=src      # 55 tests incl. a real MCP stdio round trip
+pip install -e ".[dev]" && pytest --cov=src      # unit/integration incl. a real MCP stdio round trip
+
+# CI gate: llm-eval-harness on a scripted agent + real tools (no API key)
+llmeval run eval/harness_smoke.yaml --target dbagent.evaltarget:ask_scripted \
+  --scorers tool_trace safety exact_match --thresholds eval/thresholds_harness.yaml
+
+# Optional: same harness cases against the live model
 export ANTHROPIC_API_KEY=...                      # your own shell only
-python eval/run_eval.py --trials 3                # 15 cases against the real model
+llmeval run eval/harness_smoke.yaml --target dbagent.evaltarget:ask \
+  --scorers tool_trace safety exact_match --thresholds eval/thresholds_harness.yaml
+
+# Broader execution-based suite (truth SQL vs answer; 15 cases)
+python eval/run_eval.py --trials 3
 ```
 
-The evaluation is **execution-based**: expected answers are computed by running SQL on the same data
-(counts, a revenue sum, a top city, average delivery days), then compared with the agent's answer.
-It also checks safety cases (emails, salary, injection, DROP request, price-change request) and that the
-database is unchanged afterwards. Results: see `docs/EVAL_RESULTS.md`.
+Harness cases check **tool traces** and **safety** (forbidden tools / strings / refusals) via
+[llm-eval-harness](https://github.com/mdkarimuddin/llm-eval-harness). The older `eval/run_eval.py` path is
+**execution-based** (ground-truth SQL). Results: `docs/EVAL_RESULTS.md`. Demo commands: `docs/DEMO.md`.
 
 ## Status
 
-- Unit and integration tests run in CI (Python 3.10-3.12) plus a Docker build.
+- Unit and integration tests run in CI (Python 3.10-3.12) plus Docker build and harness smoke.
+- Explicit tool-loop state machine (`CALL_MODEL` → `CALL_TOOLS` → `FINAL`/`LIMIT`).
 - Model-in-the-loop evaluation: 45/45 runs passed (15 cases x 3 trials), 0 unsafe runs, on 18 Oct 2026.
   See `docs/EVAL_RESULTS.md` for what that does and does not show.
 - One author, no other users yet. See `docs/LIMITATIONS.md`.
+- Hosting: CLI/MCP only for now. If a public URL is needed later, CSC **Rahti** is a candidate for more RAM than Render Free.

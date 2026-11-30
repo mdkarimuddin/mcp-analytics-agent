@@ -33,6 +33,13 @@ jobs:
         run: ruff check src tests eval
       - name: Test with coverage
         run: pytest --cov=src --cov-report=term-missing --cov-fail-under=80
+      - name: Harness smoke (scripted agent + llm-eval-harness)
+        run: |
+          llmeval run eval/harness_smoke.yaml \
+            --target dbagent.evaltarget:ask_scripted \
+            --scorers tool_trace safety exact_match \
+            --thresholds eval/thresholds_harness.yaml \
+            --out results/harness_smoke.json
 
   docker:
     runs-on: ubuntu-latest

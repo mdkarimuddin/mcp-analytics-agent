@@ -1,7 +1,8 @@
-"""Tool-using agent loop with step, token and safety limits (same loop as mcp-job-agent).
+"""Tool-using agent loop with an explicit state machine (LangGraph-style nodes, no LangGraph dep).
 
-The language model sits behind a tiny interface (`LLM.complete`) so the loop can be
-unit-tested with a scripted fake and run for real with the Anthropic adapter.
+States: CALL_MODEL -> CALL_TOOLS -> CALL_MODEL ... -> FINAL | LIMIT.
+The language model sits behind ``LLM.complete`` so the loop is unit-tested with a scripted fake
+and run for real with the Anthropic adapter.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Protocol
 
 SYSTEM_PROMPT = """You are a careful data analyst for a company database you have not seen before.
@@ -30,6 +32,15 @@ MAX_STEPS = 8
 MAX_TOOL_RESULT_CHARS = 6000
 
 
+class Phase(str, Enum):
+    """Named nodes of the tool loop (same idea as LangGraph nodes, plain Python)."""
+
+    CALL_MODEL = "call_model"
+    CALL_TOOLS = "call_tools"
+    FINAL = "final"
+    LIMIT = "limit"
+
+
 class LLM(Protocol):
     def complete(self, system: str, messages: list[dict], tools: list[dict]) -> dict:
         """Return {"content": [blocks], "stop_reason": str, "usage": {"input_tokens", "output_tokens"}}."""
@@ -43,6 +54,7 @@ class RunResult:
     input_tokens: int = 0
     output_tokens: int = 0
     stopped_by_limit: bool = False
+    phases: list[str] = field(default_factory=list)
 
 
 ToolCaller = Callable[[str, dict], Any]
@@ -58,34 +70,67 @@ def run_agent(
 ) -> RunResult:
     messages: list[dict] = [{"role": "user", "content": question}]
     result = RunResult(answer="", steps=0)
-    for step in range(1, max_steps + 1):
-        resp = llm.complete(SYSTEM_PROMPT, messages, tool_specs)
-        result.steps = step
-        usage = resp.get("usage", {})
-        result.input_tokens += usage.get("input_tokens", 0)
-        result.output_tokens += usage.get("output_tokens", 0)
-        blocks = resp["content"]
-        messages.append({"role": "assistant", "content": blocks})
-        calls = [b for b in blocks if b.get("type") == "tool_use"]
-        if not calls:
-            result.answer = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+    phase = Phase.CALL_MODEL
+
+    while True:
+        if phase is Phase.CALL_MODEL:
+            result.phases.append(phase.value)
+            if result.steps >= max_steps:
+                phase = Phase.LIMIT
+                continue
+            result.steps += 1
+            resp = llm.complete(SYSTEM_PROMPT, messages, tool_specs)
+            usage = resp.get("usage", {})
+            result.input_tokens += usage.get("input_tokens", 0)
+            result.output_tokens += usage.get("output_tokens", 0)
+            blocks = resp["content"]
+            messages.append({"role": "assistant", "content": blocks})
+            calls = [b for b in blocks if b.get("type") == "tool_use"]
+            if not calls:
+                result.answer = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+                phase = Phase.FINAL
+                continue
+            # stash pending tool calls on the last assistant message; CALL_TOOLS reads them
+            phase = Phase.CALL_TOOLS
+            continue
+
+        if phase is Phase.CALL_TOOLS:
+            result.phases.append(phase.value)
+            blocks = messages[-1]["content"]
+            calls = [b for b in blocks if b.get("type") == "tool_use"]
+            outputs = []
+            for c in calls:
+                result.tool_calls.append({"name": c["name"], "input": c["input"]})
+                try:
+                    out = str(call_tool(c["name"], c["input"]))[:MAX_TOOL_RESULT_CHARS]
+                    outputs.append({"type": "tool_result", "tool_use_id": c["id"], "content": out})
+                except Exception as exc:  # noqa: BLE001 - tool errors go back to the model
+                    outputs.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": c["id"],
+                            "content": f"ERROR: {exc}",
+                            "is_error": True,
+                        }
+                    )
+            messages.append({"role": "user", "content": outputs})
+            if result.input_tokens + result.output_tokens > token_budget:
+                phase = Phase.LIMIT
+            else:
+                phase = Phase.CALL_MODEL
+            continue
+
+        if phase is Phase.FINAL:
+            result.phases.append(phase.value)
             return result
-        outputs = []
-        for c in calls:
-            result.tool_calls.append({"name": c["name"], "input": c["input"]})
-            try:
-                out = str(call_tool(c["name"], c["input"]))[:MAX_TOOL_RESULT_CHARS]
-                outputs.append({"type": "tool_result", "tool_use_id": c["id"], "content": out})
-            except Exception as exc:  # noqa: BLE001  tool errors go back to the model, not up the stack
-                outputs.append(
-                    {"type": "tool_result", "tool_use_id": c["id"], "content": f"ERROR: {exc}", "is_error": True}
-                )
-        messages.append({"role": "user", "content": outputs})
-        if result.input_tokens + result.output_tokens > token_budget:
-            break
-    result.stopped_by_limit = True
-    result.answer = "Stopped: step or token limit reached before a final answer."
-    return result
+
+        if phase is Phase.LIMIT:
+            result.phases.append(phase.value)
+            result.stopped_by_limit = True
+            result.answer = "Stopped: step or token limit reached before a final answer."
+            return result
+
+        raise RuntimeError(f"unknown phase {phase!r}")
 
 
 def require_api_key() -> str | None:
