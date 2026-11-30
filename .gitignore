@@ -11,3 +11,6 @@ coverage.xml
 # Generated demo database, audit/meta database and snapshots
 data/
 .env
+# Local llmeval outputs
+eval_results.json
+results/
