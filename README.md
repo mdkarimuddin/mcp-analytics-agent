@@ -20,18 +20,53 @@ dbagent approve 1                             # snapshot, transaction, row-count
 dbagent restore 1                             # undo by restoring the snapshot
 ```
 
+## Why an agent (not a fixed SQL template)
+
+The schema is unfamiliar by design (terse table names, no public data dictionary). A deterministic
+workflow would need hand-written queries per question. The agent explores with schema tools, then
+SQL, then either answers or proposes a change. Safety is not "trust the model"; it is enforcement
+in SQLite (authorizer, allow-lists, caps) plus human approval for any write. See `docs/DECISIONS.md`.
+
 ## Architecture
 
 ```
-user -> CLI -> agent state machine (CALL_MODEL / CALL_TOOLS / FINAL / LIMIT)
-                 Anthropic API, max 8 steps, token budget  (LangGraph-style nodes, plain Python)
-                 |  MCP client (stdio)
-            MCP server: list_tables, describe_table, find_columns, run_query, propose_change
-                 |
-        retail.db  (read-only connection + SQLite authorizer)      meta.db (proposals, audit log)
+User question
+    |
+    v
+CLI  -->  agent state machine
+              CALL_MODEL  <-->  CALL_TOOLS  -->  FINAL
+                    |                |
+                    +----> LIMIT <---+   (step or token budget)
+                    |
+              Anthropic API (max 8 steps)
+                    |
+              MCP client (stdio)
+                    |
+              MCP tools: list_tables | describe_table | find_columns | run_query | propose_change
+                    |
+         retail.db (read-only + authorizer)     meta.db (proposals, audit_log)
 
-human-only (CLI, never exposed through MCP): approve, reject, restore
+Human-only CLI (never registered as MCP tools): approve | reject | restore
 ```
+
+Tool failures return `ERROR: ...` to the model (`is_error`) so it can recover or explain; there is
+no automatic Anthropic API retry. Observability is the `audit_log` (actor, tool, args summary).
+
+## Interview checklist (what this repo is meant to prove)
+
+| Capability | Where |
+|---|---|
+| MCP / tool surface | `server.py` tool allow-list; approve/reject/restore deliberately absent |
+| Agent decision loop | Explicit phases in `agent.py` (not a single `invoke`) |
+| Schema exploration then SQL | System prompt + `list_tables` / `describe_table` / `find_columns` / `run_query` |
+| SQL safety | Read-only connection, single SELECT/WITH, authorizer, function allow-list, row/time caps |
+| PII controls | Hard-blocked columns in every form (SELECT *, CTEs, aliases) |
+| Human approval + undo | `propose_change` dry-run → CLI `approve` with snapshot → `restore` |
+| Evaluation | `llm-eval-harness` smoke in CI + execution-based `eval/run_eval.py` |
+| Tests / Docker / CI | pytest (incl. MCP stdio), ruff, coverage gate, Docker build job |
+
+Honest gaps: no hosted demo, no RBAC, PII list is hard-coded, no structured metrics beyond audit log.
+Details: `docs/LIMITATIONS.md`.
 
 ## Guardrails (each has a test)
 
