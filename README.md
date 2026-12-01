@@ -31,23 +31,29 @@ in SQLite (authorizer, allow-lists, caps) plus human approval for any write. See
 
 ```
 User question
-    |
-    v
-CLI  -->  agent state machine
-              CALL_MODEL  <-->  CALL_TOOLS  -->  FINAL
-                    |                |
-                    +----> LIMIT <---+   (step or token budget)
-                    |
-              Anthropic API (max 8 steps)
-                    |
-              MCP client (stdio)
-                    |
-              MCP tools: list_tables | describe_table | find_columns | run_query | propose_change
-                    |
-         retail.db (read-only + authorizer)     meta.db (proposals, audit_log)
-
-Human-only CLI (never registered as MCP tools): approve | reject | restore
+      |
+      v
+     CLI
+      |
+      v
+ Agent loop (CALL_MODEL <-> CALL_TOOLS -> FINAL | LIMIT)
+      |
+      v
+    Model  -->  tool selection  -->  MCP allow-list only
+                                      |
+          +---------------------------+---------------------------+
+          |                           |                           |
+   schema tools                 run_query                  propose_change
+ (list/describe/find)      SQL + PII/safety              dry-run only
+          |                           |                           |
+          +-------------->  result / proposal  <------------------+
+                                      |
+                         answer to user  OR  "pending approval"
 ```
+
+**Human path (not MCP tools):** `approve` / `reject` / `restore` on the CLI only.  
+Approval snapshots `retail.db`, re-checks row counts, commits; `restore` rolls back from the snapshot.  
+`meta.db` holds proposals and `audit_log`.
 
 Tool failures return `ERROR: ...` to the model (`is_error`) so it can recover or explain; there is
 no automatic Anthropic API retry. Observability is the `audit_log` (actor, tool, args summary).
